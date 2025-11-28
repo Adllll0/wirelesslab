@@ -1,0 +1,648 @@
+
+
+#include "ns3/core-module.h"
+#include "ns3/network-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/applications-module.h"
+#include "ns3/lte-module.h"
+#include "ns3/mobility-module.h"
+#include "ns3/energy-module.h"
+#include "ns3/stats-module.h"
+#include "ns3/config-store.h"
+#include <cmath>
+#include <vector>
+#include <map>
+
+using namespace ns3;
+using namespace ns3::energy;
+
+NS_LOG_COMPONENT_DEFINE("AlabCompleteResearch");
+
+//priority
+enum PacketPriority {
+    CRITICAL = 0,    // critic
+    STANDARD = 1,    // stand
+    BACKGROUND = 2   // back
+};
+
+// structure
+struct AlabPacket {
+    Time generationTime;
+    uint32_t size;
+    PacketPriority priority;
+    Time deadline;
+    
+    AlabPacket(Time genTime, uint32_t pktSize, PacketPriority pri, Time dl) 
+        : generationTime(genTime), size(pktSize), priority(pri), deadline(dl) {}
+};
+
+// todo
+class AlabCompleteClient : public Application
+{
+public:
+    static TypeId GetTypeId(void) {
+        static TypeId tid = TypeId("AlabCompleteClient")
+            .SetParent<Application>()
+            .AddConstructor<AlabCompleteClient>()
+            .AddAttribute("PacketSize", "Packet size", UintegerValue(50),
+                         MakeUintegerAccessor(&AlabCompleteClient::m_packetSize),
+                         MakeUintegerChecker<uint32_t>())
+            .AddAttribute("GenInterval", "Packet generation interval", TimeValue(Seconds(60)),
+                         MakeTimeAccessor(&AlabCompleteClient::m_genInterval),
+                         MakeTimeChecker())
+            .AddAttribute("QBase", "Base queue threshold", UintegerValue(200),
+                         MakeUintegerAccessor(&AlabCompleteClient::m_qBase),
+                         MakeUintegerChecker<uint32_t>())
+            .AddAttribute("Beta", "Aggressiveness factor", DoubleValue(1000.0),
+                         MakeDoubleAccessor(&AlabCompleteClient::m_beta),
+                         MakeDoubleChecker<double>())
+            .AddAttribute("Gamma", "Non-linearity factor", DoubleValue(2.0),
+                         MakeDoubleAccessor(&AlabCompleteClient::m_gamma),
+                         MakeDoubleChecker<double>())
+            .AddAttribute("SafetyMargin", "Latency safety margin", TimeValue(Seconds(30)),
+                         MakeTimeAccessor(&AlabCompleteClient::m_safetyMargin),
+                         MakeTimeChecker());
+        return tid;
+    }
+
+    AlabCompleteClient() 
+        : m_packetSize(50), m_genInterval(Seconds(60)), m_qBase(200), 
+          m_beta(1000.0), m_gamma(2.0), m_safetyMargin(Seconds(30)),
+          m_totalPackets(0), m_totalEnergy(0), m_batchesSent(0) {
+        
+        // iniitialize
+        m_uniformRandom = CreateObject<UniformRandomVariable>();
+        m_uniformRandom->SetAttribute("Min", DoubleValue(0.0));
+        m_uniformRandom->SetAttribute("Max", DoubleValue(1.0));
+    }
+
+    void Setup(Ptr<Socket> socket, Address address, Ptr<EnergySource> source) {
+        m_socket = socket;
+        m_peer = address;
+        m_energySource = source;
+        m_initialEnergy = source->GetRemainingEnergy();
+        m_lastEnergyRecord = m_initialEnergy;
+    }
+
+protected:
+    virtual void StartApplication() {
+        std::cout << "ALAB Client Starting..." << std::endl;
+        if (m_socket) m_socket->Connect(m_peer);
+        
+        // setup
+        Simulator::Schedule(Seconds(1.0), &AlabCompleteClient::GeneratePacket, this);
+        
+        // monitor
+        Simulator::Schedule(Seconds(10.0), &AlabCompleteClient::MonitorPerformance, this);
+        
+        // print
+        Simulator::Schedule(Seconds(599), &AlabCompleteClient::PrintFinalResults, this);
+    }
+
+    virtual void StopApplication() {
+        std::cout << "ALAB Client Stopping..." << std::endl;
+        if (m_socket) m_socket->Close();
+        PrintFinalResults();
+    }
+
+private:
+    void GeneratePacket() {
+        // randomize
+        double rand = m_uniformRandom->GetValue(0, 1);
+        PacketPriority priority;
+        Time deadline;
+        
+        if (rand < 0.85) {
+            priority = STANDARD;
+            deadline = Seconds(3600); // 1 hour
+        } else if (rand < 0.95) {
+            priority = CRITICAL;
+            deadline = Seconds(60);   // minute
+        } else {
+            priority = BACKGROUND;
+            deadline = Seconds(86400); // 24 hours
+        }
+        
+        // todo
+        AlabPacket packet(Simulator::Now(), m_packetSize, priority, deadline);
+        m_queue.push_back(packet);
+        m_totalPackets++;
+        
+        NS_LOG_INFO("[" << Simulator::Now().GetSeconds() << "s] Packet Generated. " 
+                     << "Priority: " << priority << ", Queue: " << m_queue.size());
+        
+        // logic
+        CheckQueue();
+        
+        // for next sche
+        Simulator::Schedule(m_genInterval, &AlabCompleteClient::GeneratePacket, this);
+    }
+
+    void CheckQueue() {
+        // 1. get battery
+        double currentEnergy = m_energySource->GetRemainingEnergy();
+        double soc = currentEnergy / m_initialEnergy;
+        
+        // 2. formula Q_th = Q_base + Beta * (1 - SoC)^Gamma
+        uint32_t q_th = m_qBase + static_cast<uint32_t>(m_beta * std::pow(1.0 - soc, m_gamma));
+        
+        // 3. current
+        uint32_t currentQBytes = 0;
+        for (const auto& packet : m_queue) {
+            currentQBytes += packet.size;
+        }
+        
+        // 4. latency
+        bool latencyTrigger = false;
+        Time minLatencyHeadroom = Time::Max();
+        
+        for (const auto& packet : m_queue) {
+            Time age = Simulator::Now() - packet.generationTime;
+            Time headroom = packet.deadline - age;
+            
+            if (headroom < minLatencyHeadroom) {
+                minLatencyHeadroom = headroom;
+            }
+            
+            // critical for imme
+            if (packet.priority == CRITICAL) {
+                latencyTrigger = true;
+                NS_LOG_INFO("CRITICAL packet detected! Immediate transmission required.");
+                break;
+            }
+            
+            // check!!! 
+            if (headroom <= m_safetyMargin) {
+                latencyTrigger = true;
+                NS_LOG_INFO("Latency trigger! Headroom: " << headroom.GetSeconds() << "s");
+                break;
+            }
+        }
+        
+        // 5. logic
+        if (currentQBytes >= q_th || latencyTrigger) {
+            NS_LOG_INFO("Transmission Triggered! Queue: " << currentQBytes 
+                         << " bytes, Threshold: " << q_th << " bytes, SoC: " << soc*100 << "%");
+            SendBatch();
+        } else {
+            NS_LOG_INFO("Waiting... Queue: " << currentQBytes << " bytes, Threshold: " << q_th 
+                         << " bytes, Min Headroom: " << minLatencyHeadroom.GetSeconds() << "s");
+        }
+    }
+
+    void SendBatch() {
+        if (m_queue.empty()) return;
+        
+        // batch size
+        uint32_t totalSize = 0;
+        for (const auto& packet : m_queue) {
+            totalSize += packet.size;
+        }
+        
+        // send
+        Ptr<Packet> batch = Create<Packet>(totalSize);
+        
+        if (m_socket) {
+            m_socket->Send(batch);
+            m_batchesSent++;
+            
+            // record result
+            double currentEnergy = m_energySource->GetRemainingEnergy();
+            double batchEnergy = m_lastEnergyRecord - currentEnergy;
+            m_totalEnergy += batchEnergy;
+            m_lastEnergyRecord = currentEnergy;
+            
+            NS_LOG_INFO("[" << Simulator::Now().GetSeconds() << "s] Batch Sent: " 
+                         << totalSize << " bytes, " << m_queue.size() << " packets");
+            NS_LOG_INFO("Energy consumed: " << m_totalEnergy << " J, Batches: " << m_batchesSent);
+            
+            // result2
+            for (const auto& packet : m_queue) {
+                Time latency = Simulator::Now() - packet.generationTime;
+                m_latencyStats[packet.priority].push_back(latency.GetSeconds());
+            }
+        }
+        
+        m_queue.clear();
+    }
+    
+    void MonitorPerformance() {
+        double currentEnergy = m_energySource->GetRemainingEnergy();
+        double soc = currentEnergy / m_initialEnergy;
+        
+        NS_LOG_INFO("=== PERFORMANCE MONITOR ===");
+        NS_LOG_INFO("Time: " << Simulator::Now().GetSeconds() << "s");
+        NS_LOG_INFO("Battery SoC: " << soc * 100 << "%");
+        NS_LOG_INFO("Total Packets: " << m_totalPackets);
+        NS_LOG_INFO("Batches Sent: " << m_batchesSent);
+        NS_LOG_INFO("Queue Size: " << m_queue.size());
+        NS_LOG_INFO("Energy Consumed: " << m_totalEnergy << " J");
+        NS_LOG_INFO("===========================");
+        
+        // every 10 min
+        if (Simulator::Now().GetSeconds() < 590) {
+            Simulator::Schedule(Seconds(600), &AlabCompleteClient::MonitorPerformance, this);
+        }
+    }
+    
+    void PrintFinalResults() {
+        std::cout << "\n" << std::string(60, '=') << std::endl;
+        std::cout << "ALAB SIMULATION FINAL RESULTS" << std::endl;
+        std::cout << std::string(60, '=') << std::endl;
+        
+        std::cout << "Total Simulation Time: " << Simulator::Now().GetSeconds() << " seconds" << std::endl;
+        std::cout << "Total Packets Generated: " << m_totalPackets << std::endl;
+        std::cout << "Batches Sent: " << m_batchesSent << std::endl;
+        std::cout << "Energy Consumed: " << m_totalEnergy << " J" << std::endl;
+        std::cout << "Battery Remaining: " << (m_energySource->GetRemainingEnergy() / m_initialEnergy) * 100 << "%" << std::endl;
+        
+        // temp
+        if (m_totalPackets > 0) {
+            double energyPerMessage = m_totalEnergy / m_totalPackets;
+            std::cout << "Energy per Message: " << energyPerMessage << " J/message" << std::endl;
+        }
+        
+        // katency
+        std::cout << "\n--- Latency Statistics ---" << std::endl;
+        const char* priorityNames[] = {"CRITICAL", "STANDARD", "BACKGROUND"};
+        
+        for (int i = 0; i < 3; i++) {
+            if (!m_latencyStats[i].empty()) {
+                double sum = 0;
+                double max = 0;
+                for (double latency : m_latencyStats[i]) {
+                    sum += latency;
+                    if (latency > max) max = latency;
+                }
+                double avg = sum / m_latencyStats[i].size();
+                
+                std::cout << priorityNames[i] << " - Count: " << m_latencyStats[i].size()
+                          << ", Avg Latency: " << avg << "s, Max Latency: " << max << "s" << std::endl;
+            }
+        }
+        
+        // battery life
+        double simulationSeconds = Simulator::Now().GetSeconds();
+        if (simulationSeconds > 0) {
+            double energyPerHour = m_totalEnergy / (simulationSeconds / 3600.0);
+            double totalBatteryEnergy = m_initialEnergy;
+            double estimatedLifetimeHours = totalBatteryEnergy / energyPerHour;
+            double estimatedLifetimeDays = estimatedLifetimeHours / 24.0;
+            
+            std::cout << "\n--- Battery Lifetime Estimate ---" << std::endl;
+            std::cout << "Estimated Battery Life: " << estimatedLifetimeDays << " days" << std::endl;
+            std::cout << "Energy Consumption Rate: " << energyPerHour << " J/hour" << std::endl;
+        }
+        
+        std::cout << std::string(60, '=') << std::endl;
+    }
+
+    // all var
+    Ptr<Socket> m_socket;
+    Address m_peer;
+    uint32_t m_packetSize;
+    Ptr<EnergySource> m_energySource;
+    std::vector<AlabPacket> m_queue;
+    Time m_genInterval;
+    uint32_t m_qBase;
+    double m_beta;
+    double m_gamma;
+    Time m_safetyMargin;
+    double m_initialEnergy;
+    double m_lastEnergyRecord;
+    
+    // todo bug
+    uint32_t m_totalPackets;
+    double m_totalEnergy;
+    uint32_t m_batchesSent;
+    std::map<int, std::vector<double>> m_latencyStats; //     
+    Ptr<UniformRandomVariable> m_uniformRandom;
+};
+
+// always on
+class ImmediateTransmissionClient : public Application
+{
+public:
+    static TypeId GetTypeId(void) {
+        static TypeId tid = TypeId("ImmediateTransmissionClient")
+            .SetParent<Application>()
+            .AddConstructor<ImmediateTransmissionClient>()
+            .AddAttribute("PacketSize", "Packet size", UintegerValue(50),
+                         MakeUintegerAccessor(&ImmediateTransmissionClient::m_packetSize),
+                         MakeUintegerChecker<uint32_t>())
+            .AddAttribute("Interval", "Packet interval", TimeValue(Seconds(60)),
+                         MakeTimeAccessor(&ImmediateTransmissionClient::m_interval),
+                         MakeTimeChecker());
+        return tid;
+    }
+
+    ImmediateTransmissionClient() : m_packetSize(50), m_interval(Seconds(60)), m_totalPackets(0), m_totalEnergy(0.0) {}
+
+    void Setup(Ptr<Socket> socket, Address address, Ptr<EnergySource> source) {
+        m_socket = socket;
+        m_peer = address;
+        m_energySource = source;
+        m_initialEnergy = source->GetRemainingEnergy();
+        m_lastEnergyRecord = m_initialEnergy;
+    }
+
+protected:
+    virtual void StartApplication() {
+        std::cout << "Immediate Transmission Client Starting..." << std::endl;
+        if (m_socket) m_socket->Connect(m_peer);
+        Simulator::Schedule(Seconds(1.0), &ImmediateTransmissionClient::SendPacket, this);
+        // print here
+        Simulator::Schedule(Seconds(599), &ImmediateTransmissionClient::PrintResults, this);
+    }
+
+    virtual void StopApplication() {
+        std::cout << "Immediate Transmission Client Stopping..." << std::endl;
+        if (m_socket) m_socket->Close();
+        PrintResults();
+    }
+
+private:
+    void SendPacket() {
+        Ptr<Packet> packet = Create<Packet>(m_packetSize);
+        
+        if (m_socket) {
+            m_socket->Send(packet);
+            m_totalPackets++;
+            
+            // energy
+            double currentEnergy = m_energySource->GetRemainingEnergy();
+            double packetEnergy = m_lastEnergyRecord - currentEnergy;
+            m_totalEnergy += packetEnergy;
+            m_lastEnergyRecord = currentEnergy;
+            
+            NS_LOG_INFO("Immediate transmission: Packet " << m_totalPackets 
+                         << ", Energy: " << m_totalEnergy << " J");
+        }
+        
+        if (Simulator::Now().GetSeconds() < 590) {
+            Simulator::Schedule(m_interval, &ImmediateTransmissionClient::SendPacket, this);
+        }
+    }
+    
+    void PrintResults() {
+        double finalEnergy = m_energySource->GetRemainingEnergy();
+        
+        std::cout << "\n" << std::string(60, '=') << std::endl;
+        std::cout << "IMMEDIATE TRANSMISSION (ALWAYS ON) RESULTS" << std::endl;
+        std::cout << std::string(60, '=') << std::endl;
+        
+        std::cout << "Total Packets: " << m_totalPackets << std::endl;
+        std::cout << "Energy Consumed: " << m_totalEnergy << " J" << std::endl;
+        if (m_totalPackets > 0) {
+            std::cout << "Energy per Message: " << (m_totalEnergy / m_totalPackets) << " J/message" << std::endl;
+        }
+        std::cout << "Battery Remaining: " << (finalEnergy / m_initialEnergy) * 100 << "%" << std::endl;
+        
+        // battery
+        double simulationSeconds = Simulator::Now().GetSeconds();
+        if (simulationSeconds > 0) {
+            double energyPerHour = m_totalEnergy / (simulationSeconds / 3600.0);
+            double totalBatteryEnergy = m_initialEnergy;
+            double estimatedLifetimeHours = totalBatteryEnergy / energyPerHour;
+            double estimatedLifetimeDays = estimatedLifetimeHours / 24.0;
+            
+            std::cout << "\n--- Battery Lifetime Estimate ---" << std::endl;
+            std::cout << "Estimated Battery Life: " << estimatedLifetimeDays << " days" << std::endl;
+            std::cout << "Energy Consumption Rate: " << energyPerHour << " J/hour" << std::endl;
+        }
+        
+        std::cout << std::string(60, '=') << std::endl;
+    }
+
+    Ptr<Socket> m_socket;
+    Address m_peer;
+    uint32_t m_packetSize;
+    Ptr<EnergySource> m_energySource;
+    Time m_interval;
+    uint32_t m_totalPackets;
+    double m_initialEnergy;
+    double m_lastEnergyRecord;
+    double m_totalEnergy;
+};
+
+// PSM+eDRX only for comparation
+class PsmEdrxOnlyClient : public Application
+{
+public:
+    static TypeId GetTypeId(void) {
+        static TypeId tid = TypeId("PsmEdrxOnlyClient")
+            .SetParent<Application>()
+            .AddConstructor<PsmEdrxOnlyClient>()
+            .AddAttribute("PacketSize", "Packet size", UintegerValue(50),
+                         MakeUintegerAccessor(&PsmEdrxOnlyClient::m_packetSize),
+                         MakeUintegerChecker<uint32_t>())
+            .AddAttribute("Interval", "Packet interval", TimeValue(Seconds(60)),
+                         MakeTimeAccessor(&PsmEdrxOnlyClient::m_interval),
+                         MakeTimeChecker());
+        return tid;
+    }
+
+    PsmEdrxOnlyClient() : m_packetSize(50), m_interval(Seconds(60)), m_totalPackets(0), m_totalEnergy(0.0) {}
+
+    void Setup(Ptr<Socket> socket, Address address, Ptr<EnergySource> source) {
+        m_socket = socket;
+        m_peer = address;
+        m_energySource = source;
+        m_initialEnergy = source->GetRemainingEnergy();
+        m_lastEnergyRecord = m_initialEnergy;
+    }
+
+protected:
+    virtual void StartApplication() {
+        std::cout << "PSM+eDRX Only Client Starting..." << std::endl;
+        if (m_socket) m_socket->Connect(m_peer);
+        Simulator::Schedule(Seconds(1.0), &PsmEdrxOnlyClient::SendPacket, this);
+        // print here
+        Simulator::Schedule(Seconds(599), &PsmEdrxOnlyClient::PrintResults, this);
+    }
+
+    virtual void StopApplication() {
+        std::cout << "PSM+eDRX Only Client Stopping..." << std::endl;
+        if (m_socket) m_socket->Close();
+        PrintResults();
+    }
+
+private:
+    void SendPacket() {
+        Ptr<Packet> packet = Create<Packet>(m_packetSize);
+        
+        if (m_socket) {
+            m_socket->Send(packet);
+            m_totalPackets++;
+            
+            // todo
+            double currentEnergy = m_energySource->GetRemainingEnergy();
+            double packetEnergy = m_lastEnergyRecord - currentEnergy;
+            m_totalEnergy += packetEnergy;
+            m_lastEnergyRecord = currentEnergy;
+            
+            NS_LOG_INFO("PSM+eDRX only: Packet " << m_totalPackets 
+                         << ", Energy: " << m_totalEnergy << " J");
+        }
+        
+        if (Simulator::Now().GetSeconds() < 590) {
+            Simulator::Schedule(m_interval, &PsmEdrxOnlyClient::SendPacket, this);
+        }
+    }
+    
+    void PrintResults() {
+        double finalEnergy = m_energySource->GetRemainingEnergy();
+        
+        std::cout << "\n" << std::string(60, '=') << std::endl;
+        std::cout << "PSM+eDRX ONLY RESULTS" << std::endl;
+        std::cout << std::string(60, '=') << std::endl;
+        
+        std::cout << "Total Packets: " << m_totalPackets << std::endl;
+        std::cout << "Energy Consumed: " << m_totalEnergy << " J" << std::endl;
+        if (m_totalPackets > 0) {
+            std::cout << "Energy per Message: " << (m_totalEnergy / m_totalPackets) << " J/message" << std::endl;
+        }
+        std::cout << "Battery Remaining: " << (finalEnergy / m_initialEnergy) * 100 << "%" << std::endl;
+        
+        // 
+        double simulationSeconds = Simulator::Now().GetSeconds();
+        if (simulationSeconds > 0) {
+            double energyPerHour = m_totalEnergy / (simulationSeconds / 3600.0);
+            double totalBatteryEnergy = m_initialEnergy;
+            double estimatedLifetimeHours = totalBatteryEnergy / energyPerHour;
+            double estimatedLifetimeDays = estimatedLifetimeHours / 24.0;
+            
+            std::cout << "\n--- Battery Lifetime Estimate ---" << std::endl;
+            std::cout << "Estimated Battery Life: " << estimatedLifetimeDays << " days" << std::endl;
+            std::cout << "Energy Consumption Rate: " << energyPerHour << " J/hour" << std::endl;
+        }
+        
+        std::cout << std::string(60, '=') << std::endl;
+    }
+
+    Ptr<Socket> m_socket;
+    Address m_peer;
+    uint32_t m_packetSize;
+    Ptr<EnergySource> m_energySource;
+    Time m_interval;
+    uint32_t m_totalPackets;
+    double m_initialEnergy;
+    double m_lastEnergyRecord;
+    double m_totalEnergy;
+};
+
+int main(int argc, char *argv[])
+{
+    // log setting
+    // LogComponentEnable("AlabCompleteResearch", LOG_LEVEL_INFO);
+    
+    // para
+    double simulationTime = 600.0; // 10分钟仿真用于测试
+    std::string strategy = "immediate";  // alab, immediate, 或 psm-only
+    
+    CommandLine cmd;
+    cmd.AddValue("time", "Simulation time in seconds", simulationTime);
+    cmd.AddValue("strategy", "Transmission strategy (alab/immediate/psm-only)", strategy);
+    cmd.Parse(argc, argv);
+    
+    std::cout << "Starting " << strategy << " strategy simulation for " << simulationTime << " seconds" << std::endl;
+    
+    // 
+    NodeContainer ueNodes;
+    ueNodes.Create(1); // UE节点
+    NodeContainer enbNodes;
+    enbNodes.Create(1); // eNB节点
+
+    // 配置LTE helper
+    Ptr<LteHelper> lteHelper = CreateObject<LteHelper>();
+    Ptr<PointToPointEpcHelper> epcHelper = CreateObject<PointToPointEpcHelper>();
+    lteHelper->SetEpcHelper(epcHelper);
+    
+    // psm
+    Config::SetDefault("ns3::LteUeRrc::T3324", TimeValue(Seconds(10)));    // Active Time (10秒)
+    Config::SetDefault("ns3::LteUeRrc::T3412", TimeValue(Seconds(3600)));  // Extended TAU (1小时)
+
+    // lte
+    NetDeviceContainer enbDevs = lteHelper->InstallEnbDevice(enbNodes);
+    NetDeviceContainer ueDevs = lteHelper->InstallUeDevice(ueNodes);
+
+    // 移动性模型
+    MobilityHelper mobility;
+    Ptr<ListPositionAllocator> positionAlloc = CreateObject<ListPositionAllocator>();
+    positionAlloc->Add(Vector(0, 0, 0));    // eNB
+    positionAlloc->Add(Vector(100, 0, 0));  // UE
+    mobility.SetPositionAllocator(positionAlloc);
+    mobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+    mobility.Install(enbNodes);
+    mobility.Install(ueNodes);
+
+    // 安装网络协议栈
+    InternetStackHelper internet;
+    internet.Install(ueNodes);
+    
+    // 分配IP地址
+    Ipv4InterfaceContainer ueIpIface = epcHelper->AssignUeIpv4Address(NetDeviceContainer(ueDevs));
+    
+    // 附着UE到eNB
+    lteHelper->Attach(ueDevs, enbDevs.Get(0));
+
+    // 能量模型 - 使用NB-IoT典型参数 
+    BasicEnergySourceHelper energySourceHelper;
+    energySourceHelper.Set("BasicEnergySourceInitialEnergyJ", DoubleValue(50000)); // 50kJ初始能量
+    
+    // 使用LTE无线电能量模型（反映PSM/eDRX状态）todo!!!!
+    LteRadioEnergyModelHelper lteRadioEnergyHelper;
+    // 设置NB-IoT典型功耗值
+    lteRadioEnergyHelper.Set("TxCurrentA", DoubleValue(0.200));      // 200mA 发送
+    lteRadioEnergyHelper.Set("RxCurrentA", DoubleValue(0.040));      // 40mA 接收
+    lteRadioEnergyHelper.Set("IdleCurrentA", DoubleValue(0.0015));   // 1.5mA 空闲（eDRX）
+    lteRadioEnergyHelper.Set("SleepCurrentA", DoubleValue(0.000004)); // 4μA PSM睡眠
+    
+    EnergySourceContainer sources = energySourceHelper.Install(ueNodes.Get(0));
+    DeviceEnergyModelContainer deviceModels = lteRadioEnergyHelper.Install(ueDevs.Get(0), sources.Get(0));
+
+    
+    Ptr<Node> pgw = epcHelper->GetPgwNode();
+    UdpEchoServerHelper echoServer(9); // 端口9
+    ApplicationContainer serverApps = echoServer.Install(pgw);
+    serverApps.Start(Seconds(0.0));
+    serverApps.Stop(Seconds(simulationTime));
+
+    
+    Ptr<Socket> socket = Socket::CreateSocket(ueNodes.Get(0), UdpSocketFactory::GetTypeId());
+    Address remoteAddr = InetSocketAddress(epcHelper->GetPgwAddress(), 9);
+
+    // 根据策略选择应用程序
+    if (strategy == "alab") {
+        Ptr<AlabCompleteClient> client = CreateObject<AlabCompleteClient>();
+        client->Setup(socket, remoteAddr, sources.Get(0));
+        ueNodes.Get(0)->AddApplication(client);
+        client->SetStartTime(Seconds(1.0));
+        client->SetStopTime(Seconds(simulationTime));
+        std::cout << "Using ALAB adaptive batching strategy with PSM+eDRX" << std::endl;
+    } else if (strategy == "immediate") {
+        Ptr<ImmediateTransmissionClient> client = CreateObject<ImmediateTransmissionClient>();
+        client->Setup(socket, remoteAddr, sources.Get(0));
+        ueNodes.Get(0)->AddApplication(client);
+        client->SetStartTime(Seconds(1.0));
+        client->SetStopTime(Seconds(simulationTime));
+        std::cout << "Using Immediate transmission strategy (Always On)" << std::endl;
+    } else if (strategy == "psm-only") {
+        Ptr<PsmEdrxOnlyClient> client = CreateObject<PsmEdrxOnlyClient>();
+        client->Setup(socket, remoteAddr, sources.Get(0));
+        ueNodes.Get(0)->AddApplication(client);
+        client->SetStartTime(Seconds(1.0));
+        client->SetStopTime(Seconds(simulationTime));
+        std::cout << "Using PSM+eDRX only strategy" << std::endl;
+    }
+
+  
+    std::cout << "Starting simulation..." << std::endl;
+    Simulator::Stop(Seconds(simulationTime));
+    Simulator::Run();
+    Simulator::Destroy();
+    
+    std::cout << "Simulation completed successfully!" << std::endl;
+    return 0;
+}
+EOF
